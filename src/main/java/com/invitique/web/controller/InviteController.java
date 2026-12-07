@@ -99,6 +99,11 @@ public class InviteController {
 
     @GetMapping("/my")
     public ResponseEntity<List<InviteResponse>> getMyInvites(@AuthenticationPrincipal User user) {
+        // "/api/invites/*" is public for guest invite pages, so an expired/invalid login lands here
+        // without a user. Say so (401) instead of returning an empty list.
+        if (user == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
         List<InviteResponse> responses = inviteService.getUserInvites(user).stream()
                 .filter(invite -> invite.getStatus() == Invite.InviteStatus.PAID)
                 .map(this::mapToResponse)
