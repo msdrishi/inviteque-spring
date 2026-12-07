@@ -202,12 +202,12 @@ public class PaymentController {
 
                 long orderAmount = toLong(order.get("amount"));
                 long paymentAmount = toLong(payment.get("amount"));
-                String paymentStatus = String.valueOf(payment.get("status"));
-                String paymentOrderId = String.valueOf(payment.get("order_id"));
+                String paymentStatus = str(payment, "status");
+                String paymentOrderId = str(payment, "order_id");
 
                 boolean statusOk = "captured".equals(paymentStatus) || "authorized".equals(paymentStatus);
                 if (!statusOk || paymentAmount != orderAmount || !request.getRazorpayOrderId().equals(paymentOrderId)
-                        || !Objects.equals(String.valueOf(order.get("receipt")), invite.getCode())) {
+                        || !Objects.equals(str(order, "receipt"), invite.getCode())) {
                     log.warn("Payment check failed for invite {}: status={}, paymentAmount={}, orderAmount={}, paymentOrder={}",
                             invite.getCode(), paymentStatus, paymentAmount, orderAmount, paymentOrderId);
                     return ResponseEntity.badRequest().body(Map.of("message", "Payment could not be confirmed with Razorpay"));
@@ -356,10 +356,10 @@ public class PaymentController {
             Payment payment = razorpay.payments.fetch(paymentId);
             long orderAmount = toLong(order.get("amount"));
             long paymentAmount = toLong(payment.get("amount"));
-            String status = String.valueOf(payment.get("status"));
-            String receipt = String.valueOf(order.get("receipt"));
+            String status = str(payment, "status");
+            String receipt = str(order, "receipt");
             if (!"captured".equals(status) || paymentAmount != orderAmount
-                    || !orderId.equals(String.valueOf(payment.get("order_id")))) {
+                    || !orderId.equals(str(payment, "order_id"))) {
                 log.warn("Webhook payment {} not applied: status={}, amount={}/{}", paymentId, status, paymentAmount, orderAmount);
                 return ResponseEntity.ok(Map.of("message", "not applicable"));
             }
@@ -480,6 +480,15 @@ public class PaymentController {
             // Razorpay returns [] when notes are empty
         }
         return new JSONObject();
+    }
+
+    /**
+     * Razorpay's Entity.get is generic; String.valueOf(entity.get(..)) binds to valueOf(char[]) and throws
+     * ClassCastException at runtime. Always read through Object.
+     */
+    private static String str(com.razorpay.Entity entity, String key) {
+        Object value = entity.get(key);
+        return value == null ? null : value.toString();
     }
 
     private static long toLong(Object value) {
