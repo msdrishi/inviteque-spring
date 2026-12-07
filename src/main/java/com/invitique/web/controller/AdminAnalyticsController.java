@@ -44,26 +44,33 @@ public class AdminAnalyticsController {
     private final VisitorLogRepository visitorLogRepository;
     private final CouponRepository couponRepository;
 
+    /**
+     * Landing-page promo banner. Returns at most ONE coupon (the newest available) with only the
+     * fields the banner needs - never the full list of unused codes.
+     */
     @GetMapping("/api/public/coupons")
     public ResponseEntity<?> getPublicActiveCoupons() {
-        List<Coupon> activeCoupons = couponRepository.findAll().stream()
+        List<Map<String, Object>> promo = couponRepository.findAllByOrderByCreatedAtDesc().stream()
                 .filter(Coupon::isAvailable)
-                .sorted((a, b) -> {
-                    if (a.getCreatedAt() == null) return 1;
-                    if (b.getCreatedAt() == null) return -1;
-                    return b.getCreatedAt().compareTo(a.getCreatedAt());
-                })
+                .limit(1)
+                .map(c -> Map.<String, Object>of(
+                        "code", c.getCode(),
+                        "discountPercentage", c.getDiscountPercentage()))
                 .collect(Collectors.toList());
-        return ResponseEntity.ok(activeCoupons);
+        return ResponseEntity.ok(promo);
     }
+
+    private static final java.util.regex.Pattern SAFE_PATH_SEGMENT = java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
     @GetMapping(value = "/api/public/meta/{templateId}/{code}")
     public ResponseEntity<String> getInviteMeta(
-            @PathVariable String templateId, 
-            @PathVariable String code, 
+            @PathVariable String templateId,
+            @PathVariable String code,
             HttpServletRequest request) {
-        
-        Optional<Invite> inviteOpt = inviteRepository.findByCode(code);
+
+        Optional<Invite> inviteOpt = SAFE_PATH_SEGMENT.matcher(templateId).matches() && SAFE_PATH_SEGMENT.matcher(code).matches()
+                ? inviteRepository.findByCode(code.toUpperCase())
+                : Optional.empty();
         if (inviteOpt.isEmpty()) {
             return ResponseEntity.status(404)
                     .header("Content-Type", "text/html; charset=UTF-8")
@@ -112,7 +119,12 @@ public class AdminAnalyticsController {
         }
         
         String imageUrl = baseUrl + "/api/public/meta/image/" + code + ".png";
-        
+
+        // Couple names / venue are user-controlled: escape everything that goes into HTML.
+        // templateId and code are restricted to [A-Za-z0-9_-] above, so they are safe in the URL/JS string.
+        title = org.springframework.web.util.HtmlUtils.htmlEscape(title);
+        desc = org.springframework.web.util.HtmlUtils.htmlEscape(desc);
+
         String html = "<!DOCTYPE html>\n" +
                "<html>\n" +
                "<head>\n" +
@@ -138,7 +150,7 @@ public class AdminAnalyticsController {
 
     @GetMapping(value = "/api/public/meta/image/{code}.png", produces = MediaType.IMAGE_PNG_VALUE)
     public ResponseEntity<byte[]> getInviteMetaImage(@PathVariable String code) {
-        Optional<Invite> inviteOpt = inviteRepository.findByCode(code);
+        Optional<Invite> inviteOpt = inviteRepository.findByCode(code.toUpperCase());
         if (inviteOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }

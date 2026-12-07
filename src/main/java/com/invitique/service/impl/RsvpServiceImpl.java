@@ -23,6 +23,9 @@ import java.util.stream.Collectors;
 @Slf4j
 public class RsvpServiceImpl implements RsvpService {
 
+    /** The RSVP form allows up to 10; this generous cap stops a crafted request inflating headcounts. */
+    private static final int MAX_GUESTS_PER_RSVP = 20;
+
     private final InviteRepository inviteRepository;
     private final WeddingEventRepository weddingEventRepository;
     private final GuestGroupRepository guestGroupRepository;
@@ -95,6 +98,7 @@ public class RsvpServiceImpl implements RsvpService {
 
         String attendance = (request.getAttendance() != null) ? request.getAttendance().trim().toLowerCase() : "yes";
         int guestCount = (request.getGuestCount() != null && request.getGuestCount() > 0) ? request.getGuestCount() : 1;
+        guestCount = Math.min(guestCount, MAX_GUESTS_PER_RSVP);
         if ("no".equalsIgnoreCase(attendance)) {
             guestCount = 0;
         }

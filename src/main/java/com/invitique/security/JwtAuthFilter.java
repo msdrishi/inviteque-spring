@@ -35,21 +35,16 @@ public class JwtAuthFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        String authHeader = request.getHeader("Authorization");
         String token = extractToken(request);
 
+        // Never log the Authorization header or token - it is a 30-day bearer credential.
         if (StringUtils.hasText(token)) {
-            System.out.println("[JWT DEBUG] Received Authorization Header: " + authHeader);
             try {
                 boolean isValid = jwtTokenProvider.validateToken(token);
-                System.out.println("[JWT DEBUG] Token validation result: " + isValid);
                 if (isValid) {
                     UUID userId = jwtTokenProvider.getUserIdFromToken(token);
-                    System.out.println("[JWT DEBUG] Extracted User ID: " + userId);
                     User user = userRepository.findById(userId).orElse(null);
-                    System.out.println("[JWT DEBUG] User found in database: " + (user != null));
                     if (user != null) {
-                        System.out.println("[JWT DEBUG] Authenticated user: " + user.getEmail());
                         List<SimpleGrantedAuthority> authorities = user.getRoles().stream()
                                 .map(role -> new SimpleGrantedAuthority("ROLE_" + role.name()))
                                 .collect(java.util.stream.Collectors.toList());
@@ -62,10 +57,8 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                     }
                 }
             } catch (Exception e) {
-                System.out.println("[JWT DEBUG] Exception during token parsing: " + e.getMessage());
+                logger.debug("JWT rejected: " + e.getClass().getSimpleName());
             }
-        } else if (authHeader != null) {
-            System.out.println("[JWT DEBUG] Received Authorization Header but could not extract token: " + authHeader);
         }
 
         filterChain.doFilter(request, response);

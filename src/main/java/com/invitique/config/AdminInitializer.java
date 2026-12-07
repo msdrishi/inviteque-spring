@@ -19,11 +19,17 @@ public class AdminInitializer implements CommandLineRunner {
     public void run(String... args) throws Exception {
         String adminEmail = "admin@inviteque.com";
         if (!userRepository.existsByEmail(adminEmail)) {
+            String initialPassword = System.getenv("ADMIN_INITIAL_PASSWORD");
+            if (initialPassword == null) initialPassword = System.getProperty("ADMIN_INITIAL_PASSWORD");
+            if (initialPassword == null || initialPassword.length() < 12) {
+                System.out.println("=== ADMIN INITIALIZER: ADMIN_INITIAL_PASSWORD not set (min 12 chars) - skipping admin creation ===");
+                return;
+            }
             System.out.println("=== ADMIN INITIALIZER: Creating default admin user ===");
             User admin = User.builder()
                     .name("System Admin")
                     .email(adminEmail)
-                    .passwordHash(passwordEncoder.encode("InvitiqueAdmin2026!Secure"))
+                    .passwordHash(passwordEncoder.encode(initialPassword))
                     .provider(User.AuthProvider.LOCAL)
                     .build();
             admin.addRole(Role.ADMIN);

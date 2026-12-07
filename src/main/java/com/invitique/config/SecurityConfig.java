@@ -5,6 +5,7 @@ import com.invitique.security.OAuth2SuccessHandler;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
@@ -31,14 +32,21 @@ public class SecurityConfig {
                 .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
+                        // Guest lists / CSV exports: owner or admin only (checked again in the controller).
+                        // Must be declared before the "/api/public/**" permitAll rule.
+                        .requestMatchers("/api/public/rsvp/weddings/**").authenticated()
                         // Public endpoints
                         .requestMatchers("/api/auth/**").permitAll()
                         .requestMatchers("/api/auth/oauth2/callback/*").permitAll()
                         .requestMatchers("/api/public/**").permitAll()
-                        .requestMatchers("/api/templates", "/api/templates/**").permitAll()
-                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/invites/*").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/templates", "/api/templates/**").permitAll()
+                        .requestMatchers("/api/templates/**").hasRole("ADMIN")
+                        .requestMatchers(HttpMethod.GET, "/api/invites/*").permitAll()
                         .requestMatchers("/error").permitAll()
-                        .requestMatchers("/api/images/**").permitAll()
+                        // Razorpay server-to-server webhook; authenticated by its HMAC signature in the controller.
+                        .requestMatchers(HttpMethod.POST, "/api/payments/webhook").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/images/*").permitAll()
+                        .requestMatchers("/api/images/**").hasRole("ADMIN")
                         // Admin endpoints
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
                         // Protected

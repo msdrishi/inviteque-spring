@@ -107,10 +107,19 @@ public class InviteController {
     }
 
     @GetMapping("/id/{id}")
-    public ResponseEntity<InviteResponse> getInviteById(@PathVariable UUID id) {
-        return inviteService.getInviteById(id)
-                .map(invite -> ResponseEntity.ok(mapToResponse(invite)))
-                .orElse(ResponseEntity.notFound().build());
+    public ResponseEntity<?> getInviteById(@PathVariable UUID id, @AuthenticationPrincipal User user) {
+        Optional<Invite> inviteOpt = inviteService.getInviteById(id);
+        if (inviteOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        Invite invite = inviteOpt.get();
+        boolean isOwner = user != null && invite.getUser().getId().equals(user.getId());
+        boolean isAdmin = user != null && user.getRoles() != null
+                && user.getRoles().contains(com.invitique.domain.model.Role.ADMIN);
+        if (!isOwner && !isAdmin) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Unauthorized"));
+        }
+        return ResponseEntity.ok(mapToResponse(invite));
     }
 
     @GetMapping("/{idOrCode}/features")

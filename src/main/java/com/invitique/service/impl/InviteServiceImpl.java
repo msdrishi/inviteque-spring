@@ -19,6 +19,7 @@ import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
+@lombok.extern.slf4j.Slf4j
 public class InviteServiceImpl implements InviteService {
 
     private final InviteRepository inviteRepository;
@@ -78,24 +79,22 @@ public class InviteServiceImpl implements InviteService {
             }
         }
 
-        if (request.getStatus() != null) {
-            try {
-                invite.setStatus(Invite.InviteStatus.valueOf(request.getStatus()));
-            } catch (IllegalArgumentException e) {
-                invite.setStatus(Invite.InviteStatus.DRAFT);
-            }
-        } else if (invite.getStatus() == null) {
+        // Payment status is owned by the server (PaymentController / admin). Regular users can never
+        // set it from the request body; only admins may (used by admin custom-invite provisioning).
+        applyStatusIfAdmin(user, invite, request);
+        if (invite.getStatus() == null) {
             invite.setStatus(Invite.InviteStatus.DRAFT);
         }
 
-        invite.setTemplateId(request.getTemplateId());
+        applyTemplateId(user, invite, request.getTemplateId());
 
         applyFlatFields(invite, request);
 
+        stripEntitlementFlags(user, request);
         if (request.getInvitationData() != null) invite.setInvitationData(mergeMap(invite.getInvitationData(), request.getInvitationData()));
         if (request.getEventData() != null) invite.setEventData(mergeMap(invite.getEventData(), request.getEventData()));
         if (request.getRsvpData() != null) invite.setRsvpData(mergeMap(invite.getRsvpData(), request.getRsvpData()));
-        if (request.getCouponCode() != null) invite.setCouponCode(request.getCouponCode());
+        // couponCode is recorded only by PaymentController after a server-validated purchase.
 
         Invite savedInvite = inviteRepository.save(invite);
 
@@ -103,12 +102,8 @@ public class InviteServiceImpl implements InviteService {
             try {
                 rsvpService.syncEventsFromScheduleData(savedInvite);
             } catch (Exception syncEx) {
-                // Log and ignore
+                log.warn("Failed to sync RSVP events for invite {}", savedInvite.getCode(), syncEx);
             }
-        }
-
-        if (savedInvite.getStatus() == Invite.InviteStatus.PAID && savedInvite.getCouponCode() != null) {
-            claimCoupon(savedInvite.getCouponCode(), savedInvite);
         }
 
         return savedInvite;
@@ -194,6 +189,26 @@ public class InviteServiceImpl implements InviteService {
         }
     }
 
+    /**
+     * RSVP entitlement flags are written only by PaymentController / admin. A regular save must not
+     * set them, otherwise an abandoned checkout leaves the invite looking "RSVP paid".
+     * Existing stored values are kept (mergeMap only applies keys present in the request).
+     */
+    private void stripEntitlementFlags(User user, InviteRequest request) {
+        if (isAdmin(user)) return;
+        if (request.getRsvpData() != null) {
+            Map<String, Object> r = new java.util.HashMap<>(request.getRsvpData());
+            r.remove("isPaid");
+            r.remove("hasRsvp");
+            request.setRsvpData(r);
+        }
+        if (request.getInvitationData() != null) {
+            Map<String, Object> i = new java.util.HashMap<>(request.getInvitationData());
+            i.remove("isRsvpPaid");
+            request.setInvitationData(i);
+        }
+    }
+
     private Map<String, Object> mergeMap(Map<String, Object> existing, Map<String, Object> updates) {
         Map<String, Object> result = existing != null ? new java.util.HashMap<>(existing) : new java.util.HashMap<>();
         result.putAll(updates);
@@ -210,21 +225,16 @@ public class InviteServiceImpl implements InviteService {
             throw new RuntimeException("Unauthorized to update this invite");
         }
 
-        if (request.getTemplateId() != null) invite.setTemplateId(request.getTemplateId());
+        applyTemplateId(user, invite, request.getTemplateId());
         if (request.getSlug() != null && !request.getSlug().isBlank() && invite.getSlug() == null) {
             invite.setSlug(request.getSlug());
         }
 
-        if (request.getStatus() != null) {
-            try {
-                invite.setStatus(Invite.InviteStatus.valueOf(request.getStatus()));
-            } catch (IllegalArgumentException e) {
-                // Ignore
-            }
-        }
+        applyStatusIfAdmin(user, invite, request);
 
         applyFlatFields(invite, request);
 
+        stripEntitlementFlags(user, request);
         if (request.getInvitationData() != null) invite.setInvitationData(mergeMap(invite.getInvitationData(), request.getInvitationData()));
         if (request.getEventData() != null) invite.setEventData(mergeMap(invite.getEventData(), request.getEventData()));
         if (request.getRsvpData() != null) invite.setRsvpData(mergeMap(invite.getRsvpData(), request.getRsvpData()));
@@ -279,6 +289,31 @@ public class InviteServiceImpl implements InviteService {
 
         if (savedInvite.getCouponCode() != null) {
             claimCoupon(savedInvite.getCouponCode(), savedInvite);
+        }
+    }
+
+    private static boolean isAdmin(User user) {
+        return user != null && user.getRoles() != null
+                && user.getRoles().contains(com.invitique.domain.model.Role.ADMIN);
+    }
+
+    /** A paid invite keeps the template it was paid for (prevents switching to a pricier one for free). */
+    private void applyTemplateId(User user, Invite invite, String templateId) {
+        if (templateId == null || templateId.isBlank()) return;
+        if (invite.getStatus() == Invite.InviteStatus.PAID && invite.getTemplateId() != null && !isAdmin(user)) {
+            return;
+        }
+        invite.setTemplateId(templateId);
+    }
+
+    private void applyStatusIfAdmin(User user, Invite invite, InviteRequest request) {
+        if (request.getStatus() == null || !isAdmin(user)) {
+            return;
+        }
+        try {
+            invite.setStatus(Invite.InviteStatus.valueOf(request.getStatus()));
+        } catch (IllegalArgumentException ignored) {
+            // keep current status
         }
     }
 

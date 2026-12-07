@@ -35,14 +35,20 @@ public class OAuth2SuccessHandler extends SimpleUrlAuthenticationSuccessHandler 
         String name = oauthUser.getAttribute("name");
         String googleId = oauthUser.getAttribute("sub");
 
-        System.out.println("OAuth2 Login Attempt for email: " + email);
-        System.out.println("OAuth2 User Attributes: " + oauthUser.getAttributes());
+        if (email == null || email.isBlank()) {
+            getRedirectStrategy().sendRedirect(request, response, frontendBaseUrl() + "/login?error=oauth_no_email");
+            return;
+        }
+        if (name == null || name.isBlank()) {
+            name = email.substring(0, email.indexOf('@') > 0 ? email.indexOf('@') : email.length());
+        }
+        final String displayName = name;
 
         // Find or create user
         User user = userRepository.findByEmail(email).orElseGet(() -> {
             User newUser = User.builder()
                     .email(email)
-                    .name(name)
+                    .name(displayName)
                     .googleId(googleId)
                     .provider(User.AuthProvider.GOOGLE)
                     .build();
@@ -58,6 +64,16 @@ public class OAuth2SuccessHandler extends SimpleUrlAuthenticationSuccessHandler 
         String token = jwtTokenProvider.generateToken(user.getId(), user.getEmail());
 
         // Redirect back to frontend with token
+        String userName = user.getName() != null ? user.getName() : displayName;
+        String targetUrl = frontendBaseUrl() + "/login-success?token=" + token +
+                           "&userId=" + user.getId().toString() +
+                           "&name=" + java.net.URLEncoder.encode(userName, java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20") +
+                           "&email=" + java.net.URLEncoder.encode(user.getEmail(), java.nio.charset.StandardCharsets.UTF_8);
+
+        getRedirectStrategy().sendRedirect(request, response, targetUrl);
+    }
+
+    private static String frontendBaseUrl() {
         String frontendUrl = System.getenv("FRONTEND_URL");
         if (frontendUrl == null) {
             frontendUrl = System.getProperty("FRONTEND_URL", "http://localhost:5173");
@@ -65,12 +81,6 @@ public class OAuth2SuccessHandler extends SimpleUrlAuthenticationSuccessHandler 
         if (frontendUrl.endsWith("/")) {
             frontendUrl = frontendUrl.substring(0, frontendUrl.length() - 1);
         }
-
-        String targetUrl = frontendUrl + "/login-success?token=" + token +
-                           "&userId=" + user.getId().toString() +
-                           "&name=" + user.getName().replace(" ", "%20") +
-                           "&email=" + user.getEmail();
-        
-        getRedirectStrategy().sendRedirect(request, response, targetUrl);
+        return frontendUrl;
     }
 }

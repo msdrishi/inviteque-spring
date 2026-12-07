@@ -20,7 +20,7 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/images")
-@CrossOrigin(origins = "*") // Update as per your security policy
+// CORS comes from the global CorsConfig; write/delete/migrate endpoints are ADMIN-only (SecurityConfig).
 public class ImageController {
 
     @Autowired

@@ -18,12 +18,20 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.security.SecureRandom;
 import java.time.LocalDateTime;
-import java.util.Random;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 @RequiredArgsConstructor
 public class AuthServiceImpl implements AuthService {
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final int MAX_OTP_ATTEMPTS = 5;
+    // In-memory guards (single Render instance). Move to the DB/Redis if the backend is ever scaled out.
+    private static final Map<Object, Integer> OTP_FAILED_ATTEMPTS = new ConcurrentHashMap<>();
+    private static final Map<String, LocalDateTime> OTP_LAST_SENT = new ConcurrentHashMap<>();
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -84,11 +92,17 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional
     public void sendOtp(String phoneNumber) {
-        // Generate a 6-digit random code
-        String code = String.format("%06d", new Random().nextInt(1000000));
-        
-        // Deactivate previous unverified OTPs for this phone number
         LocalDateTime now = LocalDateTime.now();
+
+        // Throttle: at most one OTP per phone number every 30 seconds.
+        LocalDateTime lastSent = OTP_LAST_SENT.get(phoneNumber);
+        if (lastSent != null && lastSent.isAfter(now.minusSeconds(30))) {
+            throw new RuntimeException("Please wait a few seconds before requesting another code");
+        }
+        OTP_LAST_SENT.put(phoneNumber, now);
+
+        // Generate a 6-digit code with a cryptographically secure RNG
+        String code = String.format("%06d", SECURE_RANDOM.nextInt(1000000));
         
         OtpVerification otpVerification = OtpVerification.builder()
                 .phoneNumber(phoneNumber)
@@ -112,9 +126,20 @@ public class AuthServiceImpl implements AuthService {
                 .findFirstByPhoneNumberAndVerifiedFalseAndExpiryTimeAfterOrderByCreatedAtDesc(phoneNumber, now)
                 .orElseThrow(() -> new RuntimeException("Invalid or expired OTP"));
 
-        if (!otpVerification.getCode().equals(code)) {
+        // Brute-force guard: an OTP is dead after MAX_OTP_ATTEMPTS wrong guesses.
+        Object otpKey = otpVerification.getId() != null ? otpVerification.getId() : phoneNumber;
+        int attempts = OTP_FAILED_ATTEMPTS.getOrDefault(otpKey, 0);
+        if (attempts >= MAX_OTP_ATTEMPTS) {
+            throw new RuntimeException("Too many attempts. Please request a new code");
+        }
+
+        if (code == null || !java.security.MessageDigest.isEqual(
+                otpVerification.getCode().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                code.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            OTP_FAILED_ATTEMPTS.put(otpKey, attempts + 1);
             throw new RuntimeException("Invalid verification code");
         }
+        OTP_FAILED_ATTEMPTS.remove(otpKey);
 
         otpVerification.setVerified(true);
         otpVerificationRepository.save(otpVerification);
