@@ -13,4 +13,5 @@ public interface GuestGroupEventRepository extends JpaRepository<GuestGroupEvent
     List<GuestGroupEvent> findByGuestGroup(GuestGroup guestGroup);
     List<GuestGroupEvent> findByGuestGroupId(UUID guestGroupId);
     void deleteByGuestGroupId(UUID guestGroupId);
+    boolean existsByEventId(UUID eventId);
 }

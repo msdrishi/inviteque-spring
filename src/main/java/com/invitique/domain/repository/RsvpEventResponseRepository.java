@@ -15,6 +15,7 @@ public interface RsvpEventResponseRepository extends JpaRepository<RsvpEventResp
     List<RsvpEventResponse> findByRsvp(Rsvp rsvp);
     List<RsvpEventResponse> findByRsvpId(UUID rsvpId);
     List<RsvpEventResponse> findByEventId(UUID eventId);
+    boolean existsByEventId(UUID eventId);
 
     @Query("SELECT rer FROM RsvpEventResponse rer WHERE rer.rsvp.id IN :rsvpIds")
     List<RsvpEventResponse> findByRsvpIds(@Param("rsvpIds") List<UUID> rsvpIds);

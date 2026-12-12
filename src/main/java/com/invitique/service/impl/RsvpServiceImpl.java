@@ -123,7 +123,10 @@ public class RsvpServiceImpl implements RsvpService {
         if (request.getEvents() != null && !request.getEvents().isEmpty()) {
             List<WeddingEvent> allEvents = weddingEventRepository.findByWeddingOrderBySortOrderAscCreatedAtAsc(invite);
             Map<UUID, WeddingEvent> eventMap = allEvents.stream().collect(Collectors.toMap(WeddingEvent::getId, e -> e));
-            Map<String, WeddingEvent> nameMap = allEvents.stream().collect(Collectors.toMap(e -> e.getName().toLowerCase(), e -> e, (a, b) -> a));
+            // Current events win over removed ones that share a name
+            Map<String, WeddingEvent> nameMap = allEvents.stream()
+                    .sorted(Comparator.comparing(WeddingEvent::getIsActive).reversed())
+                    .collect(Collectors.toMap(e -> e.getName().toLowerCase(), e -> e, (a, b) -> a));
 
             for (RsvpSubmissionRequest.EventResponseItem item : request.getEvents()) {
                 WeddingEvent event = null;
@@ -275,6 +278,7 @@ public class RsvpServiceImpl implements RsvpService {
         List<RsvpSummaryResponse.EventCountDto> eventCounts = new ArrayList<>();
 
         for (WeddingEvent ev : events) {
+            if (!ev.getIsActive()) continue; // removed from the schedule
             long evAttending = rsvpEventResponseRepository.countAttendingByEventId(ev.getId());
             long evDeclined = rsvpEventResponseRepository.countDeclinedByEventId(ev.getId());
             long evMaybe = rsvpEventResponseRepository.countMaybeByEventId(ev.getId());
@@ -327,7 +331,7 @@ public class RsvpServiceImpl implements RsvpService {
             List<RsvpEventResponse> evList = eventResponsesMap.getOrDefault(r.getId(), Collections.emptyList());
             String eventsAttended = evList.stream()
                     .filter(e -> "yes".equalsIgnoreCase(e.getResponse()))
-                    .map(e -> e.getEvent().getName())
+                    .map(e -> replyEventName(e.getEvent()))
                     .collect(Collectors.joining("; "));
 
             String submitted = r.getSubmittedAt() != null ? r.getSubmittedAt().format(dtf) : "";
@@ -374,6 +378,7 @@ public class RsvpServiceImpl implements RsvpService {
         List<RsvpSummaryResponse.EventCountDto> eventCounts = new ArrayList<>();
 
         for (WeddingEvent ev : events) {
+            if (!ev.getIsActive()) continue; // removed from the schedule
             long evAttending = rsvpEventResponseRepository.countAttendingByEventId(ev.getId());
             long evDeclined = rsvpEventResponseRepository.countDeclinedByEventId(ev.getId());
             long evMaybe = rsvpEventResponseRepository.countMaybeByEventId(ev.getId());
@@ -472,7 +477,7 @@ public class RsvpServiceImpl implements RsvpService {
             List<RsvpEventResponse> evList = eventResponsesMap.getOrDefault(r.getId(), Collections.emptyList());
             String eventsAttended = evList.stream()
                     .filter(e -> "yes".equalsIgnoreCase(e.getResponse()))
-                    .map(e -> e.getEvent().getName())
+                    .map(e -> replyEventName(e.getEvent()))
                     .collect(Collectors.joining("; "));
 
             String submitted = r.getSubmittedAt() != null ? r.getSubmittedAt().format(dtf) : "";
@@ -595,64 +600,130 @@ public class RsvpServiceImpl implements RsvpService {
             return;
         }
 
+        // With no titled item at all there is nothing to match against, so leave the events as they are.
+        if (items.stream().allMatch(item -> scheduleItemTitle(item) == null)) {
+            return;
+        }
+
         List<WeddingEvent> existing = weddingEventRepository.findByWeddingOrderBySortOrderAscCreatedAtAsc(invite);
+        Map<Map<String, Object>, WeddingEvent> matches = matchScheduleItemsToEvents(items, existing);
 
         int order = 0;
-        for (int i = 0; i < items.size(); i++) {
-            Map<String, Object> item = items.get(i);
-            String title = (String) item.get("title");
-            if (title == null || title.trim().isEmpty()) {
-                title = (String) item.get("name");
-            }
+        for (Map<String, Object> item : items) {
+            String title = scheduleItemTitle(item);
             String time = (String) item.get("time");
             String date = (String) item.get("date");
             String desc = (String) item.get("description");
+            WeddingEvent ev = matches.get(item);
 
-            if (title != null && !title.trim().isEmpty()) {
-                if (i < existing.size()) {
-                    // Update existing event details in-place
-                    WeddingEvent ev = existing.get(i);
-                    ev.setName(title.trim());
-                    ev.setEventDate(date);
-                    ev.setEventTime(time);
-                    if (desc != null) ev.setAddress(desc);
+            if (title == null) {
+                // Title temporarily blank: keep the event (and its replies) untouched, in its place.
+                if (ev != null) {
                     ev.setSortOrder(order++);
-                    ev.setIsActive(true);
-                    weddingEventRepository.save(ev);
-                } else {
-                    // Add newly added event
-                    WeddingEvent ev = WeddingEvent.builder()
-                            .wedding(invite)
-                            .name(title.trim())
-                            .eventDate(date)
-                            .eventTime(time)
-                            .address(desc)
-                            .sortOrder(order++)
-                            .isActive(true)
-                            .build();
                     weddingEventRepository.save(ev);
                 }
+            } else if (ev != null) {
+                // Update existing event details in-place
+                ev.setName(title);
+                ev.setEventDate(date);
+                ev.setEventTime(time);
+                if (desc != null) ev.setAddress(desc);
+                ev.setSortOrder(order++);
+                ev.setIsActive(true);
+                weddingEventRepository.save(ev);
+            } else {
+                // Add newly added event
+                weddingEventRepository.save(WeddingEvent.builder()
+                        .wedding(invite)
+                        .name(title)
+                        .eventDate(date)
+                        .eventTime(time)
+                        .address(desc)
+                        .sortOrder(order++)
+                        .isActive(true)
+                        .build());
             }
         }
 
-        // If events were deleted from the schedule, soft-delete or remove surplus events
-        if (existing.size() > items.size()) {
-            for (int i = items.size(); i < existing.size(); i++) {
-                WeddingEvent surplus = existing.get(i);
-                try {
-                    long responseCount = rsvpEventResponseRepository.countAttendingByEventId(surplus.getId());
-                    if (responseCount > 0) {
-                        surplus.setIsActive(false);
-                        weddingEventRepository.save(surplus);
-                    } else {
-                        weddingEventRepository.delete(surplus);
-                    }
-                } catch (Exception ex) {
-                    surplus.setIsActive(false);
-                    weddingEventRepository.save(surplus);
+        // Events no longer in the schedule. Keep (inactive) any that guests answered, and any a guest group is
+        // limited to: deleting the group's last link would make the group see every event.
+        Set<WeddingEvent> matched = Collections.newSetFromMap(new IdentityHashMap<>());
+        matched.addAll(matches.values());
+        for (WeddingEvent removed : existing) {
+            if (matched.contains(removed) || !removed.getIsActive()) continue;
+            if (rsvpEventResponseRepository.existsByEventId(removed.getId())
+                    || guestGroupEventRepository.existsByEventId(removed.getId())) {
+                removed.setIsActive(false);
+                weddingEventRepository.save(removed);
+            } else {
+                weddingEventRepository.delete(removed);
+            }
+        }
+    }
+
+    /**
+     * Pairs schedule items with the events guests may already have answered. Name decides; position is only used
+     * to recognise a rename. Items without a match are missing from the result (keyed by item identity).
+     */
+    private Map<Map<String, Object>, WeddingEvent> matchScheduleItemsToEvents(List<Map<String, Object>> items, List<WeddingEvent> existing) {
+        Map<Map<String, Object>, WeddingEvent> matches = new IdentityHashMap<>();
+        List<WeddingEvent> active = existing.stream().filter(WeddingEvent::getIsActive).collect(Collectors.toList());
+        List<WeddingEvent> inactive = existing.stream().filter(e -> !e.getIsActive()).collect(Collectors.toList());
+        List<WeddingEvent> unmatched = new ArrayList<>(active);
+
+        // Same-named events (e.g. two receptions) are told apart by date and time where possible.
+        matchByName(items, unmatched, matches, true);
+        matchByName(items, unmatched, matches, false);
+        // Re-adding a removed event brings back its earlier replies.
+        matchByName(items, inactive, matches, true);
+        matchByName(items, inactive, matches, false);
+
+        // Rename: the number of events is unchanged and the item sits exactly where the leftover event was.
+        List<Map<String, Object>> slots = items;
+        if (slots.size() != active.size()) {
+            slots = items.stream().filter(item -> scheduleItemTitle(item) != null).collect(Collectors.toList());
+        }
+        if (slots.size() == active.size()) {
+            for (int i = 0; i < slots.size(); i++) {
+                WeddingEvent samePlace = active.get(i);
+                if (!matches.containsKey(slots.get(i)) && unmatched.contains(samePlace)) {
+                    matches.put(slots.get(i), samePlace);
                 }
             }
         }
+        return matches;
+    }
+
+    private void matchByName(List<Map<String, Object>> items, List<WeddingEvent> candidates,
+                             Map<Map<String, Object>, WeddingEvent> matches, boolean sameDateAndTime) {
+        for (Map<String, Object> item : items) {
+            String title = scheduleItemTitle(item);
+            if (title == null || matches.containsKey(item)) continue;
+            for (Iterator<WeddingEvent> it = candidates.iterator(); it.hasNext(); ) {
+                WeddingEvent ev = it.next();
+                if (title.equalsIgnoreCase(ev.getName().trim())
+                        && (!sameDateAndTime || (Objects.equals(item.get("date"), ev.getEventDate())
+                        && Objects.equals(item.get("time"), ev.getEventTime())))) {
+                    matches.put(item, ev);
+                    it.remove();
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Trimmed title of a schedule item, or null when it has none. */
+    private String scheduleItemTitle(Map<String, Object> item) {
+        String title = (String) item.get("title");
+        if (title == null || title.trim().isEmpty()) {
+            title = (String) item.get("name");
+        }
+        return title == null || title.trim().isEmpty() ? null : title.trim();
+    }
+
+    /** Event name for the couple's guest list and CSV; replies to an event they removed are kept but marked. */
+    private String replyEventName(WeddingEvent event) {
+        return Boolean.FALSE.equals(event.getIsActive()) ? event.getName() + " (removed)" : event.getName();
     }
 
     private List<WeddingEvent> generateEventsFromScheduleData(Invite invite) {
@@ -735,7 +806,7 @@ public class RsvpServiceImpl implements RsvpService {
         List<RsvpDetailResponse.EventResponseDetail> eventDetails = eventResponses.stream()
                 .map(er -> RsvpDetailResponse.EventResponseDetail.builder()
                         .eventId(er.getEvent().getId())
-                        .eventName(er.getEvent().getName())
+                        .eventName(replyEventName(er.getEvent()))
                         .eventDate(er.getEvent().getEventDate())
                         .eventTime(er.getEvent().getEventTime())
                         .venue(er.getEvent().getVenue())
