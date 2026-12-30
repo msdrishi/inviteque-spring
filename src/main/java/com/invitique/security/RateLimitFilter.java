@@ -36,7 +36,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
             "/api/payments/order", 30,
             "/api/payments/verify", 30,
             // Generous: many guests can share one mobile-carrier IP when an invite is forwarded in a group.
-            "/api/public/rsvp", 60
+            "/api/public/rsvp", 60,
+            // PIN tries on a customized invite's RSVP dashboard (each invite also locks after 5 wrong PINs).
+            "/api/public/custom-rsvp", 20
     );
 
     private final Map<String, Window> windows = new ConcurrentHashMap<>();
