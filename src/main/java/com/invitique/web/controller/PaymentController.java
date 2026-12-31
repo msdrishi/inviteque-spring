@@ -2,15 +2,15 @@ package com.invitique.web.controller;
 
 import com.invitique.domain.model.Coupon;
 import com.invitique.domain.model.Invite;
+import com.invitique.domain.model.PaymentOrder;
 import com.invitique.domain.model.User;
 import com.invitique.domain.repository.CouponRepository;
 import com.invitique.domain.repository.InviteRepository;
+import com.invitique.domain.repository.PaymentOrderRepository;
 import com.invitique.dto.request.InviteRequest;
-import com.invitique.service.EmailService;
 import com.invitique.service.InviteService;
-import com.razorpay.Order;
-import com.razorpay.Payment;
-import com.razorpay.RazorpayClient;
+import com.invitique.service.PaymentService;
+import com.invitique.service.RazorpayGateway;
 import com.razorpay.Utils;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
@@ -23,8 +23,11 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -51,12 +54,6 @@ public class PaymentController {
     private static final long DEFAULT_TEMPLATE_PAISE = 2499_00L;
     private static final long FALLBACK_LOW_TIER_PAISE = 1999_00L;
 
-    @Value("${razorpay.key-id:}")
-    private String keyId;
-
-    @Value("${razorpay.key-secret:}")
-    private String keySecret;
-
     @Value("${razorpay.enabled:false}")
     private boolean enabled;
 
@@ -66,9 +63,10 @@ public class PaymentController {
     private final InviteRepository inviteRepository;
     private final InviteService inviteService;
     private final CouponRepository couponRepository;
-    private final EmailService emailService;
     private final com.invitique.domain.repository.TemplateRepository templateRepository;
-    private final com.invitique.service.RsvpService rsvpService;
+    private final PaymentOrderRepository orderRepository;
+    private final PaymentService paymentService;
+    private final RazorpayGateway razorpay;
 
     // ---------------------------------------------------------------------------------------------
     // Order
@@ -94,45 +92,110 @@ public class PaymentController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Unauthorized"));
         }
 
-        Quote quote = computeQuote(invite, Boolean.TRUE.equals(request.getWantsRsvp()), request.getCouponCode());
-
-        if (quote.totalPaise <= 0) {
-            // Nothing to charge (fully discounted, or nothing new to buy). Client completes via /verify.
-            return ResponseEntity.ok(Map.of("enabled", true, "free", true, "amount", 0));
-        }
-
         try {
-            RazorpayClient razorpay = new RazorpayClient(keyId, keySecret);
-            JSONObject notes = new JSONObject();
-            notes.put("inviteCode", invite.getCode());
-            notes.put("wantsRsvp", String.valueOf(quote.rsvpPaise > 0));
-            notes.put("templatePaise", String.valueOf(quote.templatePaise));
-            notes.put("rsvpPaise", String.valueOf(quote.rsvpPaise));
-            if (quote.couponCode != null) notes.put("couponCode", quote.couponCode);
+            // An earlier attempt may have been paid without the browser reporting it: never charge twice.
+            if (paymentService.syncInvite(invite)) {
+                invite = inviteRepository.findById(invite.getId()).orElse(invite);
+            }
 
-            JSONObject orderRequest = new JSONObject();
-            orderRequest.put("amount", quote.totalPaise);
-            orderRequest.put("currency", "INR");
-            orderRequest.put("receipt", invite.getCode());
-            orderRequest.put("notes", notes);
+            Quote quote = computeQuote(invite, Boolean.TRUE.equals(request.getWantsRsvp()), request.getCouponCode());
+            if (quote.totalPaise <= 0) {
+                // Nothing to charge (already paid, fully discounted, or nothing new to buy). Client completes via /verify.
+                return ResponseEntity.ok(Map.of("enabled", true, "free", true, "amount", 0,
+                        "alreadyPaid", invite.getStatus() == Invite.InviteStatus.PAID));
+            }
 
-            Order order = razorpay.orders.create(orderRequest);
-            String razorpayOrderId = order.get("id");
-
-            invite.setRazorpayOrderId(razorpayOrderId);
-            inviteRepository.save(invite);
-
+            String orderId = openOrder(invite, quote);
             return ResponseEntity.ok(Map.of(
                     "enabled", true,
-                    "orderId", razorpayOrderId,
+                    "orderId", orderId,
                     "amount", quote.totalPaise,
-                    "keyId", keyId,
-                    "currency", "INR"
+                    "keyId", razorpay.keyId(),
+                    "currency", "INR",
+                    "expiresInSeconds", PaymentService.PAY_WINDOW.toSeconds()
             ));
         } catch (Exception e) {
             log.error("Failed to create Razorpay order for invite {}", invite.getCode(), e);
             return ResponseEntity.internalServerError().body(Map.of("message", "Failed to initialize payment. Please try again."));
         }
+    }
+
+    /**
+     * Reuses the open order when the purchase is the same. Razorpay accepts only one successful payment per order,
+     * so retrying on the same one cannot charge the customer twice.
+     */
+    private String openOrder(Invite invite, Quote quote) throws com.razorpay.RazorpayException {
+        Instant now = Instant.now();
+        Instant expiresAt = now.plus(PaymentService.PAY_WINDOW);
+        boolean rsvp = quote.rsvpPaise > 0;
+        for (PaymentOrder open : orderRepository.findByInviteIdOrderByCreatedAtDesc(invite.getId())) {
+            if (open.getStatus() == PaymentOrder.Status.CREATED && open.getAmountPaise() == quote.totalPaise
+                    && open.isWantsRsvp() == rsvp && Objects.equals(open.getCouponCode(), quote.couponCode)
+                    && open.getCreatedAt().isAfter(now.minus(Duration.ofDays(1)))) {
+                orderRepository.extend(open.getOrderId(), expiresAt);
+                return open.getOrderId();
+            }
+        }
+
+        JSONObject notes = new JSONObject();
+        notes.put("inviteCode", invite.getCode());
+        notes.put("wantsRsvp", String.valueOf(rsvp));
+        notes.put("templatePaise", String.valueOf(quote.templatePaise));
+        notes.put("rsvpPaise", String.valueOf(quote.rsvpPaise));
+        if (quote.couponCode != null) notes.put("couponCode", quote.couponCode);
+
+        String orderId = razorpay.createOrder(quote.totalPaise, invite.getCode(), notes);
+        orderRepository.save(PaymentOrder.builder().orderId(orderId).inviteId(invite.getId()).amountPaise(quote.totalPaise)
+                .wantsRsvp(rsvp).couponCode(quote.couponCode).expiresAt(expiresAt).build());
+        invite.setRazorpayOrderId(orderId);
+        inviteRepository.save(invite);
+        return orderId;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Status: what the payment screen shows. Asks Razorpay, so it is right even when the browser lost the result.
+    // ---------------------------------------------------------------------------------------------
+
+    @GetMapping("/status")
+    public ResponseEntity<?> status(@AuthenticationPrincipal User user, @RequestParam String code,
+                                    @RequestParam(required = false) String orderId) {
+        Optional<Invite> inviteOpt = findInvite(code);
+        if (inviteOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("message", "Invite not found"));
+        }
+        Invite invite = inviteOpt.get();
+        if (!isOwner(invite, user)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Unauthorized"));
+        }
+
+        List<PaymentOrder> orders = orderRepository.findByInviteIdOrderByCreatedAtDesc(invite.getId());
+        PaymentOrder order = orders.stream().filter(o -> !notBlank(orderId) || o.getOrderId().equals(orderId)).findFirst().orElse(null);
+        String wanted = order != null ? order.getOrderId() : invite.getRazorpayOrderId();
+        boolean paid = order != null ? order.getStatus() == PaymentOrder.Status.PAID : invite.getStatus() == Invite.InviteStatus.PAID;
+
+        PaymentService.Check check = null;
+        boolean checked = true;
+        if (!paid && enabled && notBlank(wanted)) {
+            try {
+                check = paymentService.syncOrder(wanted);
+                // A payment made on another open order of this invite counts too.
+                paid = check.paid() || (orders.size() > 1 && paymentService.syncInvite(invite));
+            } catch (Exception e) {
+                log.warn("Could not ask Razorpay about order {}: {}", wanted, e.getMessage());
+                checked = false; // the page must say "still checking", never "not paid"
+            }
+        }
+
+        Map<String, Object> body = new HashMap<>();
+        body.put("state", paid ? "PAID" : notBlank(wanted) ? "PENDING" : "NONE");
+        body.put("checked", checked);
+        body.put("processing", check != null && check.processing());
+        body.put("failure", check != null ? check.lastFailure() : null);
+        body.put("templateId", invite.getTemplateId());
+        body.put("code", invite.getCode());
+        body.put("amount", order != null ? order.getAmountPaise() / 100.0 : null);
+        body.put("secondsLeft", order != null ? Math.max(0, Duration.between(Instant.now(), order.getExpiresAt()).toSeconds()) : 0);
+        return ResponseEntity.ok(body);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -157,7 +220,7 @@ public class PaymentController {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Unauthorized"));
         }
         // Lock the row until this transaction ends so the webhook cannot apply the same payment concurrently.
-        invite = inviteRepository.findByCodeForUpdate(invite.getCode()).orElse(invite);
+        invite = paymentService.lock(invite);
 
         boolean hasPaymentIds = notBlank(request.getRazorpayOrderId()) && notBlank(request.getRazorpayPaymentId());
 
@@ -182,42 +245,22 @@ public class PaymentController {
             couponToClaim = quote.couponCode;
         } else if (hasPaymentIds) {
             // ---- Paid path: verify against Razorpay, never against client values ----
-            if (!request.getRazorpayOrderId().equals(invite.getRazorpayOrderId())) {
-                log.warn("Order id mismatch for invite {}: request={}, stored={}",
-                        invite.getCode(), request.getRazorpayOrderId(), invite.getRazorpayOrderId());
-                return ResponseEntity.badRequest().body(Map.of("message", "Payment does not belong to this invitation"));
-            }
+            // The order may be an earlier one than the invite remembers; apply() checks it was opened for this invite.
             try {
-                JSONObject options = new JSONObject();
-                options.put("razorpay_order_id", request.getRazorpayOrderId());
-                options.put("razorpay_payment_id", request.getRazorpayPaymentId());
-                options.put("razorpay_signature", request.getRazorpaySignature());
-                if (!notBlank(request.getRazorpaySignature()) || !Utils.verifyPaymentSignature(options, keySecret)) {
+                if (!notBlank(request.getRazorpaySignature()) || !razorpay.isValidSignature(request.getRazorpayOrderId(),
+                        request.getRazorpayPaymentId(), request.getRazorpaySignature())) {
                     return ResponseEntity.badRequest().body(Map.of("message", "Payment signature verification failed"));
                 }
-
-                RazorpayClient razorpay = new RazorpayClient(keyId, keySecret);
-                Order order = razorpay.orders.fetch(request.getRazorpayOrderId());
-                Payment payment = razorpay.payments.fetch(request.getRazorpayPaymentId());
-
-                long orderAmount = toLong(order.get("amount"));
-                long paymentAmount = toLong(payment.get("amount"));
-                String paymentStatus = str(payment, "status");
-                String paymentOrderId = str(payment, "order_id");
-
-                boolean statusOk = "captured".equals(paymentStatus) || "authorized".equals(paymentStatus);
-                if (!statusOk || paymentAmount != orderAmount || !request.getRazorpayOrderId().equals(paymentOrderId)
-                        || !Objects.equals(str(order, "receipt"), invite.getCode())) {
-                    log.warn("Payment check failed for invite {}: status={}, paymentAmount={}, orderAmount={}, paymentOrder={}",
-                            invite.getCode(), paymentStatus, paymentAmount, orderAmount, paymentOrderId);
+                RazorpayGateway.GatewayOrder order = razorpay.order(request.getRazorpayOrderId());
+                RazorpayGateway.GatewayPayment payment = razorpay.payment(request.getRazorpayPaymentId());
+                if (!Objects.equals(order.receipt(), invite.getCode())) {
+                    return ResponseEntity.badRequest().body(Map.of("message", "Payment does not belong to this invitation"));
+                }
+                if (!paymentService.apply(saveContent(user, invite, request), order, payment, user)) {
                     return ResponseEntity.badRequest().body(Map.of("message", "Payment could not be confirmed with Razorpay"));
                 }
-
-                JSONObject notes = notesOf(order);
-                paidPaise = orderAmount;
-                rsvpPurchased = "true".equals(notes.optString("wantsRsvp"));
-                couponToClaim = notes.has("couponCode") ? notes.optString("couponCode") : null;
-            } catch (Exception e) {
+                return ResponseEntity.ok(Map.of("success", true, "message", "Payment verified and saved successfully"));
+            } catch (com.razorpay.RazorpayException e) {
                 log.error("Failed to verify Razorpay payment for invite {}", invite.getCode(), e);
                 return ResponseEntity.internalServerError().body(Map.of("message", "Payment verification error. Please contact support if you were charged."));
             }
@@ -244,73 +287,21 @@ public class PaymentController {
             }
         }
 
-        // ---- Apply: save content (status from client is ignored by InviteService), then grant entitlements ----
-        Invite finalInvite = invite;
-        if (request.getInviteRequest() != null) {
-            InviteRequest content = request.getInviteRequest();
-            content.setStatus(null);
-            content.setId(invite.getId().toString());
-            content.setCode(invite.getCode());
-            finalInvite = inviteService.createOrUpdateInvite(user, content);
-        }
-
-        grantPurchase(finalInvite, hadRsvpBefore || rsvpPurchased, paidPaise,
-                hasPaymentIds ? request.getRazorpayOrderId() : null,
-                hasPaymentIds ? request.getRazorpayPaymentId() : null,
-                couponToClaim, couponAlreadyClaimed, user);
+        // ---- Apply: save content, then grant entitlements ----
+        paymentService.grant(saveContent(user, invite, request), hadRsvpBefore || rsvpPurchased, paidPaise,
+                null, null, couponToClaim, couponAlreadyClaimed, user);
 
         return ResponseEntity.ok(Map.of("success", true, "message", "Payment verified and saved successfully"));
     }
 
-    /** Marks the invite paid and grants RSVP; shared by browser verification and the webhook. */
-    private void grantPurchase(Invite finalInvite, boolean grantRsvp, long paidPaise, String orderId, String paymentId,
-                               String couponToClaim, String couponAlreadyClaimed, User user) {
-        finalInvite.setStatus(Invite.InviteStatus.PAID);
-        finalInvite.setHasRsvp(grantRsvp);
-
-        Map<String, Object> rData = finalInvite.getRsvpData() != null ? new HashMap<>(finalInvite.getRsvpData()) : new HashMap<>();
-        rData.put("hasRsvp", grantRsvp);
-        rData.put("isPaid", grantRsvp);
-        rData.put("enabled", grantRsvp);
-        finalInvite.setRsvpData(rData);
-
-        Map<String, Object> iData = finalInvite.getInvitationData() != null ? new HashMap<>(finalInvite.getInvitationData()) : new HashMap<>();
-        iData.put("hasRsvp", grantRsvp);
-        iData.put("isRsvpPaid", grantRsvp);
-        finalInvite.setInvitationData(iData);
-
-        if (paymentId != null) {
-            finalInvite.setRazorpayOrderId(orderId);
-            finalInvite.setRazorpayPaymentId(paymentId);
-        }
-        double previouslyPaid = finalInvite.getAmountPaid() != null ? finalInvite.getAmountPaid() : 0.0;
-        finalInvite.setAmountPaid(previouslyPaid + paidPaise / 100.0);
-        finalInvite.setPaidAt(LocalDateTime.now());
-
-        if (couponToClaim != null) {
-            int claimed = couponRepository.claimIfAvailable(couponToClaim, finalInvite.getId(), LocalDateTime.now());
-            if (claimed == 0) {
-                // Customer already paid the discounted price; record it but flag for review.
-                log.warn("Coupon {} was already used when payment for invite {} completed", couponToClaim, finalInvite.getCode());
-            }
-            finalInvite.setCouponCode(couponToClaim);
-        } else if (couponAlreadyClaimed != null) {
-            finalInvite.setCouponCode(couponAlreadyClaimed);
-        }
-
-        inviteRepository.save(finalInvite);
-
-        try {
-            rsvpService.syncEventsFromScheduleData(finalInvite);
-        } catch (Exception syncEx) {
-            log.warn("Failed to sync RSVP events upon payment", syncEx);
-        }
-
-        try {
-            emailService.sendOrderNotification(finalInvite, user != null ? user : finalInvite.getUser());
-        } catch (Exception mailEx) {
-            log.error("Email notification sending failed", mailEx);
-        }
+    /** Saves the design sent along with the payment, if any (the status in it is ignored by InviteService). */
+    private Invite saveContent(User user, Invite invite, PaymentVerificationRequest request) {
+        InviteRequest content = request.getInviteRequest();
+        if (content == null) return invite;
+        content.setStatus(null);
+        content.setId(invite.getId().toString());
+        content.setCode(invite.getCode());
+        return inviteService.createOrUpdateInvite(user, content);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -319,7 +310,6 @@ public class PaymentController {
     // ---------------------------------------------------------------------------------------------
 
     @PostMapping("/webhook")
-    @Transactional
     public ResponseEntity<?> webhook(@RequestBody String body,
                                      @RequestHeader(value = "X-Razorpay-Signature", required = false) String signature) {
         if (!enabled || !notBlank(webhookSecret)) {
@@ -351,37 +341,8 @@ public class PaymentController {
             if (!notBlank(paymentId) || !notBlank(orderId)) return ResponseEntity.ok(Map.of("message", "ignored"));
 
             // Re-read from Razorpay: the webhook body is only a trigger, never the source of truth.
-            RazorpayClient razorpay = new RazorpayClient(keyId, keySecret);
-            Order order = razorpay.orders.fetch(orderId);
-            Payment payment = razorpay.payments.fetch(paymentId);
-            long orderAmount = toLong(order.get("amount"));
-            long paymentAmount = toLong(payment.get("amount"));
-            String status = str(payment, "status");
-            String receipt = str(order, "receipt");
-            if (!"captured".equals(status) || paymentAmount != orderAmount
-                    || !orderId.equals(str(payment, "order_id"))) {
-                log.warn("Webhook payment {} not applied: status={}, amount={}/{}", paymentId, status, paymentAmount, orderAmount);
-                return ResponseEntity.ok(Map.of("message", "not applicable"));
-            }
-
-            Optional<Invite> inviteOpt = inviteRepository.findByCodeForUpdate(receipt);
-            if (inviteOpt.isEmpty()) {
-                log.warn("Webhook payment {} has unknown receipt {}", paymentId, receipt);
-                return ResponseEntity.ok(Map.of("message", "unknown invite"));
-            }
-            Invite invite = inviteOpt.get();
-            if (paymentId.equals(invite.getRazorpayPaymentId()) && invite.getStatus() == Invite.InviteStatus.PAID) {
-                return ResponseEntity.ok(Map.of("message", "already applied"));
-            }
-
-            JSONObject notes = notesOf(order);
-            boolean rsvpPurchased = "true".equals(notes.optString("wantsRsvp"));
-            String couponToClaim = notes.has("couponCode") ? notes.optString("couponCode") : null;
-            boolean hadRsvpBefore = Boolean.TRUE.equals(invite.getHasRsvp());
-
-            log.info("Webhook applying payment {} to invite {} (amount {} paise)", paymentId, invite.getCode(), orderAmount);
-            grantPurchase(invite, hadRsvpBefore || rsvpPurchased, orderAmount, orderId, paymentId, couponToClaim, null, null);
-            return ResponseEntity.ok(Map.of("message", "applied"));
+            boolean recorded = paymentService.syncOrder(orderId).paid();
+            return ResponseEntity.ok(Map.of("message", recorded ? "applied" : "not applicable"));
         } catch (Exception e) {
             log.error("Razorpay webhook processing failed", e);
             // Non-2xx makes Razorpay retry later.
@@ -470,30 +431,6 @@ public class PaymentController {
         if (ir == null) return false;
         return Boolean.TRUE.equals(ir.getHasRsvp())
                 || (ir.getRsvpData() != null && Boolean.TRUE.equals(ir.getRsvpData().get("enabled")));
-    }
-
-    private static JSONObject notesOf(Order order) {
-        try {
-            Object notes = order.get("notes");
-            if (notes instanceof JSONObject) return (JSONObject) notes;
-        } catch (Exception ignored) {
-            // Razorpay returns [] when notes are empty
-        }
-        return new JSONObject();
-    }
-
-    /**
-     * Razorpay's Entity.get is generic; String.valueOf(entity.get(..)) binds to valueOf(char[]) and throws
-     * ClassCastException at runtime. Always read through Object.
-     */
-    private static String str(com.razorpay.Entity entity, String key) {
-        Object value = entity.get(key);
-        return value == null ? null : value.toString();
-    }
-
-    private static long toLong(Object value) {
-        if (value instanceof Number) return ((Number) value).longValue();
-        return Long.parseLong(String.valueOf(value));
     }
 
     private static boolean notBlank(String s) {

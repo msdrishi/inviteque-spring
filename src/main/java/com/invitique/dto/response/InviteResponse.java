@@ -18,6 +18,7 @@ public class InviteResponse {
     private UUID inviteId;
     private Boolean success;
     private String templateId;
+    private Integer templateVersion;
     private String code;
     private String slug;
     private String status;

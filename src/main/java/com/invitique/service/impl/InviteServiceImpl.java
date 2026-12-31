@@ -6,9 +6,12 @@ import com.invitique.domain.repository.InviteRepository;
 import com.invitique.domain.repository.CouponRepository;
 import com.invitique.dto.request.InviteRequest;
 import com.invitique.service.InviteService;
+import com.invitique.service.TemplateVersions;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -25,6 +28,7 @@ public class InviteServiceImpl implements InviteService {
     private final InviteRepository inviteRepository;
     private final CouponRepository couponRepository;
     private final com.invitique.service.RsvpService rsvpService;
+    private final com.invitique.service.FeatureFlagService featureFlagService;
     private static final String ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     private final Random random = new Random();
 
@@ -79,6 +83,9 @@ public class InviteServiceImpl implements InviteService {
             }
         }
 
+        boolean wasPaid = invite.getStatus() == Invite.InviteStatus.PAID;
+        String previousTemplateId = invite.getTemplateId();
+
         // Payment status is owned by the server (PaymentController / admin). Regular users can never
         // set it from the request body; only admins may (used by admin custom-invite provisioning).
         applyStatusIfAdmin(user, invite, request);
@@ -87,6 +94,7 @@ public class InviteServiceImpl implements InviteService {
         }
 
         applyTemplateId(user, invite, request.getTemplateId());
+        applyTemplateVersion(user, invite, request, wasPaid, previousTemplateId);
 
         applyFlatFields(invite, request);
 
@@ -225,7 +233,10 @@ public class InviteServiceImpl implements InviteService {
             throw new RuntimeException("Unauthorized to update this invite");
         }
 
+        boolean wasPaid = invite.getStatus() == Invite.InviteStatus.PAID;
+        String previousTemplateId = invite.getTemplateId();
         applyTemplateId(user, invite, request.getTemplateId());
+        applyTemplateVersion(user, invite, request, wasPaid, previousTemplateId);
         if (request.getSlug() != null && !request.getSlug().isBlank() && invite.getSlug() == null) {
             invite.setSlug(request.getSlug());
         }
@@ -304,6 +315,41 @@ public class InviteServiceImpl implements InviteService {
             return;
         }
         invite.setTemplateId(templateId);
+    }
+
+    /**
+     * Records which engine the invite uses. A paid invite never changes engine, and older paid invites are
+     * left unmarked. The browser only says which editor it used; the rules here decide what is kept.
+     */
+    private void applyTemplateVersion(User user, Invite invite, InviteRequest request, boolean wasPaid, String previousTemplateId) {
+        int version;
+        if (wasPaid) {
+            version = TemplateVersions.of(invite);
+        } else {
+            boolean sameTemplate = previousTemplateId != null && previousTemplateId.equalsIgnoreCase(invite.getTemplateId());
+            int current = sameTemplate ? TemplateVersions.of(invite) : TemplateVersions.V1;
+            boolean asksForV2 = request.getInvitationData() != null && "v2".equals(request.getInvitationData().get("engine"));
+
+            if (TemplateVersions.isV2Only(invite.getTemplateId()) || current == TemplateVersions.V2) {
+                version = TemplateVersions.V2;
+            } else if (asksForV2) {
+                if (!isAdmin(user) && !featureFlagService.isReleased(invite.getTemplateId())) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "This template is not available in the new editor yet.");
+                }
+                version = TemplateVersions.V2;
+            } else {
+                version = TemplateVersions.V1;
+            }
+            invite.setTemplateVersion(version);
+        }
+
+        // A classic invite must not pick up V2 data, or older code would read it as a V2 invite.
+        if (version == TemplateVersions.V1 && request.getInvitationData() != null) {
+            Map<String, Object> data = new java.util.HashMap<>(request.getInvitationData());
+            data.remove("engine");
+            data.remove("v2Document");
+            request.setInvitationData(data);
+        }
     }
 
     private void applyStatusIfAdmin(User user, Invite invite, InviteRequest request) {

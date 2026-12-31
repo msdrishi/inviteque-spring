@@ -27,6 +27,10 @@ public class Invite {
     @Column(name = "template_id", nullable = false)
     private String templateId;
 
+    /** 1 = classic, 2 = live editor. Set by the server only; null on older invites. Read it with TemplateVersions.of(). */
+    @Column(name = "template_version")
+    private Integer templateVersion;
+
     @Column(nullable = false, unique = true, length = 10)
     private String code;
 

@@ -287,6 +287,7 @@ public class InviteController {
                 .inviteId(invite.getId())
                 .success(true)
                 .templateId(invite.getTemplateId())
+                .templateVersion(com.invitique.service.TemplateVersions.of(invite))
                 .code(invite.getCode())
                 .slug(invite.getSlug())
                 .status(invite.getStatus().name())
